@@ -1,0 +1,20 @@
+version: 2
+sources:
+  - name: raw
+    description: Written by the collector on every poll
+    tables:
+      - name: stop_delays
+        description: One row per bus per stop, holding the last estimate made as the bus was due
+      - name: forecast_snapshots
+        description: What was known about upcoming stops at a moment in time
+      - name: cancelled_trips
+      - name: polls
+        description: One row per call to the NTA feed
+  - name: gtfs
+    description: The published timetable. Trips and stop_times are swapped on refresh, so dbt must not build views on them.
+    tables:
+      - name: routes
+      - name: stops
+  - name: ml
+    tables:
+      - name: prediction_log

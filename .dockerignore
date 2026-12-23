@@ -1,0 +1,9 @@
+.env
+.git
+.venv
+venv
+models
+**/__pycache__
+**/target
+**/logs
+**/*.egg-info

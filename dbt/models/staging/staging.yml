@@ -1,0 +1,6 @@
+version: 2
+models:
+  - name: stg_stop_delays
+    description: Settled stop observations with Dublin local time
+  - name: stg_forecast_snapshots
+    description: Forecast snapshots, unchanged

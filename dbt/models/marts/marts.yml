@@ -1,0 +1,77 @@
+version: 2
+models:
+  - name: dim_route
+    columns:
+      - name: route_key
+        description: Operator plus route number. Stable, unlike the feed's route_id.
+        data_tests: [unique, not_null]
+  - name: dim_stop
+    columns:
+      - name: stop_id
+        data_tests: [unique, not_null]
+  - name: fct_stop_delay
+    description: One row per bus per stop
+    config: {tags: [fact]}
+    columns:
+      - name: route_key
+        data_tests:
+          - not_null
+          - relationships: {arguments: {to: ref('dim_route'), field: route_key}}
+      - name: stop_id
+        data_tests:
+          - relationships: {arguments: {to: ref('dim_stop'), field: stop_id}}
+      - name: delay_s
+        data_tests: [not_null]
+      - name: punctuality
+        data_tests:
+          - accepted_values: {arguments: {values: [early, on_time, late]}}
+      - name: day_type
+        data_tests:
+          - accepted_values: {arguments: {values: [weekday, saturday, sunday]}}
+  - name: fct_forecast
+    description: Labelled training rows for the delay model
+    columns:
+      - name: actual_delay_s
+        data_tests: [not_null]
+  - name: mart_route_summary
+    columns:
+      - name: route_key
+        data_tests: [unique, not_null]
+  - name: mart_route_hour
+  - name: mart_network_hour
+  - name: mart_network_daily
+    columns:
+      - name: service_date
+        data_tests: [unique]
+  - name: mart_stop_delay
+    columns:
+      - name: stop_id
+        data_tests: [unique, not_null]
+  - name: mart_collection_day
+    columns:
+      - name: day
+        data_tests: [unique]
+  - name: mart_prediction_accuracy
+
+unit_tests:
+  - name: punctuality_boundaries_and_holidays
+    description: 61 s early is early, 5m59 late is on time, 6m00 is late; a holiday counts as a Sunday
+    model: fct_stop_delay
+    overrides:
+      macros: {is_incremental: false}
+    given:
+      - input: ref('stg_stop_delays')
+        rows:
+          - {trip_id: a, service_date: 2026-12-16, delay_s: -61, scheduled_local: 2026-12-16 08:30:00}
+          - {trip_id: b, service_date: 2026-12-16, delay_s: 359, scheduled_local: 2026-12-16 08:30:00}
+          - {trip_id: c, service_date: 2026-12-19, delay_s: 360, scheduled_local: 2026-12-20 00:10:00}
+          - {trip_id: d, service_date: 2026-12-25, delay_s: 0, scheduled_local: 2026-12-25 09:00:00}
+      - input: ref('irish_public_holidays')
+        rows:
+          - {holiday_date: 2026-12-25}
+    expect:
+      rows:
+        - {trip_id: a, hour: 8, day_type: weekday, punctuality: early}
+        - {trip_id: b, hour: 8, day_type: weekday, punctuality: on_time}
+        - {trip_id: c, hour: 0, day_type: saturday, punctuality: late}
+        - {trip_id: d, hour: 9, day_type: sunday, punctuality: on_time}

@@ -1,0 +1,32 @@
+name: busdelay
+version: "1.0.0"
+config-version: 2
+profile: busdelay
+require-dbt-version: ">=1.10.0"
+
+flags:
+  send_anonymous_usage_stats: false
+
+model-paths: ["models"]
+test-paths: ["tests"]
+macro-paths: ["macros"]
+seed-paths: ["seeds"]
+
+vars:
+  # A bus counts as on time from 1 minute early up to 6 minutes late.
+  early_seconds: -60
+  late_seconds: 360
+  # Route and stop summaries look back this many days.
+  window_days: 28
+
+models:
+  busdelay:
+    staging:
+      +materialized: view
+    marts:
+      +materialized: table
+
+seeds:
+  busdelay:
+    irish_public_holidays:
+      +column_types: {holiday_date: date, holiday_name: text}

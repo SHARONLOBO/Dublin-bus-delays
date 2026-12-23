@@ -1,0 +1,164 @@
+name: bus-delays
+
+x-restart: &restart
+  restart: unless-stopped
+  logging: {driver: json-file, options: {max-size: "10m", max-file: "3"}}
+
+x-db-env: &db-env
+  DB_HOST: postgres
+  DB_PORT: "5432"
+  DB_NAME: busdelay
+  DB_USER: busdelay
+  DB_PASSWORD: ${DB_PASSWORD:?Run the .env step in docs/DEPLOYMENT.md first}
+
+x-pipeline-env: &pipeline-env
+  NTA_API_KEY: ${NTA_API_KEY:-}
+  AGENCY_PATTERN: ${AGENCY_PATTERN:-dublin bus|go-ahead}
+  POLL_SECONDS: ${POLL_SECONDS:-65}
+  SNAPSHOT_MINUTES: ${SNAPSHOT_MINUTES:-10}
+  RAW_RETENTION_DAYS: ${RAW_RETENTION_DAYS:-30}
+  MIN_TRAIN_DAYS: ${MIN_TRAIN_DAYS:-3}
+
+x-app: &app
+  image: bus-delays-app
+  build: {context: ., dockerfile: docker/app.Dockerfile}
+
+x-airflow: &airflow
+  <<: *restart
+  image: bus-delays-airflow
+  build: {context: ., dockerfile: docker/airflow.Dockerfile}
+  environment:
+    <<: [*db-env, *pipeline-env]
+    MODEL_DIR: /models
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__CORE__PARALLELISM: "4"
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "false"
+    AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:-}
+    AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://airflow-api:8080/execution/
+    AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_USERS: admin:admin
+    AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_PASSWORDS_FILE: /models/airflow-login.json
+    AIRFLOW__API__SECRET_KEY: ${AIRFLOW_SECRET_KEY:-}
+    AIRFLOW__API__WORKERS: "1"
+    AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_JWT_SECRET:-}
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:${AIRFLOW_DB_PASSWORD:-}@postgres:5432/airflow
+    AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: "true"
+    AIRFLOW_ADMIN_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD:-}
+  volumes:
+    - models:/models
+    - airflow-logs:/opt/airflow/logs
+  depends_on: &airflow-needs
+    postgres: {condition: service_healthy}
+    db-setup: {condition: service_completed_successfully}
+    airflow-init: {condition: service_completed_successfully}
+
+services:
+  postgres:
+    <<: *restart
+    image: postgres:16
+    environment:
+      POSTGRES_DB: busdelay
+      POSTGRES_USER: busdelay
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?Run the .env step in docs/DEPLOYMENT.md first}
+      AIRFLOW_DB_PASSWORD: ${AIRFLOW_DB_PASSWORD:-}
+      DASHBOARD_DB_PASSWORD: ${DASHBOARD_DB_PASSWORD:-}
+    command: ["postgres", "-c", "shared_buffers=512MB", "-c", "work_mem=32MB", "-c", "max_wal_size=2GB"]
+    shm_size: 256mb
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./docker/initdb:/docker-entrypoint-initdb.d:ro
+    ports: ["127.0.0.1:5433:5432"]
+    healthcheck:
+      # Over TCP, so it is not fooled by the temporary server used during first setup.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U busdelay -d busdelay"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  db-setup:
+    <<: *app
+    environment: *db-env
+    command: ["python", "-m", "busdelay.db"]
+    depends_on:
+      postgres: {condition: service_healthy}
+
+  collector:
+    <<: [*app, *restart]
+    environment:
+      <<: [*db-env, *pipeline-env]
+    command: ["python", "-m", "busdelay.collector"]
+    depends_on:
+      db-setup: {condition: service_completed_successfully}
+
+  dashboard:
+    <<: [*app, *restart]
+    working_dir: /app/dashboard
+    environment: &dashboard-env
+      <<: *db-env
+      DB_USER: dashboard_ro
+      DB_PASSWORD: ${DASHBOARD_DB_PASSWORD:-}
+    command: ["streamlit", "run", "app.py", "--server.port=8501", "--server.address=0.0.0.0", "--server.headless=true"]
+    ports: ["127.0.0.1:8501:8501"]
+    depends_on:
+      db-setup: {condition: service_completed_successfully}
+
+  airflow-init:
+    <<: *airflow
+    restart: "no"
+    volumes:
+      - models:/models
+      - airflow-logs:/opt/airflow/logs
+      - ./docker/airflow-init.sh:/airflow-init.sh:ro
+    entrypoint: ["bash", "/airflow-init.sh"]
+    depends_on:
+      postgres: {condition: service_healthy}
+
+  airflow-api:
+    <<: *airflow
+    command: api-server
+    ports: ["127.0.0.1:8080:8080"]
+
+  airflow-scheduler:
+    <<: *airflow
+    command: scheduler
+
+  airflow-dag-processor:
+    <<: *airflow
+    command: dag-processor
+
+  # docker compose run --rm demo          builds simulated data in its own database
+  # docker compose up -d dashboard-demo   shows it on http://localhost:8502
+  demo:
+    <<: *app
+    profiles: [demo]
+    environment: *db-env
+    command: ["python", "-m", "busdelay.demo"]
+    depends_on:
+      db-setup: {condition: service_completed_successfully}
+
+  dashboard-demo:
+    <<: [*app, *restart]
+    profiles: [demo]
+    working_dir: /app/dashboard
+    environment:
+      <<: *dashboard-env
+      DB_NAME: busdelay_demo
+    command: ["streamlit", "run", "app.py", "--server.port=8501", "--server.address=0.0.0.0", "--server.headless=true"]
+    ports: ["127.0.0.1:8502:8501"]
+
+  # Optional public HTTPS for the dashboard. Set DOMAIN in .env, then:
+  # docker compose --profile public up -d
+  caddy:
+    <<: *restart
+    profiles: [public]
+    image: caddy:2
+    command: caddy reverse-proxy --from ${DOMAIN:-localhost} --to dashboard:8501
+    ports: ["80:80", "443:443"]
+    volumes: ["caddy-data:/data"]
+    depends_on: [dashboard]
+
+volumes:
+  pgdata:
+  models:
+  airflow-logs:
+  caddy-data:
